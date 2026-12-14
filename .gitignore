@@ -5,3 +5,6 @@ __pycache__/
 .env.*
 results/
 results-live/
+!.env.example
+config.json
+results-*/

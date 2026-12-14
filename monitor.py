@@ -3,6 +3,7 @@
 import argparse
 import ipaddress
 import json
+import logging
 import os
 import re
 import sys
@@ -11,7 +12,10 @@ from pathlib import Path
 
 import matplotlib
 import pandas as pd
-import requests
+from dotenv import dotenv_values
+
+from threat_risk import (LEVELS, LEVEL_LABELS, LOG, SourceError, api_json, assess_risk,
+                         enrich_dns, notify, respond)
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -19,7 +23,6 @@ import matplotlib.pyplot as plt
 ROOT = Path(__file__).resolve().parent
 VULNERS_URL = "https://vulners.com/api/v3/search/id/"
 CVE_PATTERN = re.compile(r"CVE-\d{4}-\d{4,}")
-HTTP_TIMEOUT = (5, 15)
 
 
 def read_json(path):
@@ -31,12 +34,12 @@ def dns_peaks(path):
     """Count queries by source IP per fixed one-minute UTC window."""
     records = []
     skipped = 0
-    with path.open(encoding="utf-8-sig") as lines:
-        for line in lines:
+    with path.open("rb") as lines:
+        for number, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
             try:
-                event = json.loads(line)
+                event = json.loads(line.decode("utf-8-sig"))
                 if not isinstance(event, dict):
                     raise ValueError("Expected an object")
                 if event.get("event_type") != "dns":
@@ -53,6 +56,7 @@ def dns_peaks(path):
                 records.append((address, timestamp.tz_convert("UTC").floor("min")))
             except (KeyError, TypeError, ValueError, OverflowError):
                 skipped += 1
+                LOG.debug("Некорректная запись Suricata, строка %d.", number)
 
     frame = pd.DataFrame(records, columns=["ip", "minute_utc"])
     windows = frame.groupby(["ip", "minute_utc"]).size().reset_index(name="queries")
@@ -62,22 +66,13 @@ def dns_peaks(path):
     return peaks, len(records), skipped
 
 
-def lookup_vulnerabilities(ids, live):
+def lookup_vulnerabilities(ids, live, key):
     if not live:
         return read_json(ROOT / "examples" / "vulners_response.json")
-    key = os.environ.get("VULNERS_API_KEY")
     if not key:
-        raise ValueError("Для --live задайте VULNERS_API_KEY.")
-    response = requests.post(
-        VULNERS_URL,
-        headers={"X-Api-Key": key},
-        json={"id": ids, "fields": ["id", "title", "cvss", "cvss3", "cvss4"]},
-        timeout=HTTP_TIMEOUT,
-        allow_redirects=False,
-    )
-    if response.status_code != 200:
-        raise ValueError("Vulners вернул HTTP {}.".format(response.status_code))
-    return response.json()
+        raise SourceError("Для --live задайте VULNERS_API_KEY.", "missing_key")
+    return api_json("Vulners", "POST", VULNERS_URL, key,
+                    json={"id": ids, "fields": ["id", "title", "cvss", "cvss3", "cvss4", "exploitation"]})
 
 
 def object_or_empty(value):
@@ -117,50 +112,16 @@ def analyze_vulnerabilities(payload, ids, threshold):
             reason = "cvss_unavailable" if document else "document_unavailable"
             unresolved.append({"cve": cve, "reason": reason})
         elif score >= threshold:
+            exploitation = object_or_empty(document.get("exploitation")).get("wildExploited")
             findings.append({
                 "type": "vulnerability",
                 "cve": cve,
                 "title": document.get("title"),
                 "cvss": score,
                 "cvss_version": version,
+                "known_exploitation": exploitation if isinstance(exploitation, bool) else None,
             })
     return findings, unresolved
-
-
-def react(findings, telegram):
-    for finding in findings:
-        if finding["type"] == "dns_burst":
-            print("[ИМИТАЦИЯ БЛОКИРОВКИ] {}: {} DNS-запросов за минуту".format(
-                finding["ip"], finding["queries"]
-            ))
-            finding["response"] = "simulated_ip_block"
-        else:
-            print("[УВЕДОМЛЕНИЕ] {} (CVSS {:.1f}): проверить применимость обновления".format(
-                finding["cve"], finding["cvss"]
-            ))
-            finding["response"] = "console_notification"
-    if not telegram or not findings:
-        return "disabled" if not telegram else "no_findings"
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        print("Для Telegram задайте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID.", file=sys.stderr)
-        return "configuration_error"
-    dns = sum(item["type"] == "dns_burst" for item in findings)
-    summary = "Мониторинг ИБ: {} DNS-аномалий, {} CVE выше порога. Подробности в локальном отчёте.".format(
-        dns, len(findings) - dns
-    )
-    try:
-        response = requests.post(
-            "https://api.telegram.org/bot{}/sendMessage".format(token),
-            json={"chat_id": chat_id, "text": summary}, timeout=HTTP_TIMEOUT, allow_redirects=False,
-        )
-        if response.status_code == 200 and object_or_empty(response.json()).get("ok") is True:
-            return "sent"
-        print("Telegram не подтвердил доставку (HTTP {}).".format(response.status_code), file=sys.stderr)
-    except (requests.RequestException, ValueError):
-        print("Не удалось отправить уведомление в Telegram.", file=sys.stderr)
-    return "delivery_error"
 
 
 def save_chart(peaks, threshold, output):
@@ -191,69 +152,201 @@ def save_chart(peaks, threshold, output):
     plt.close(fig)
 
 
-def main():
+def save_risk_chart(counts, path):
+    fig, axis = plt.subplots(figsize=(8, 4))
+    values = [counts[level] for level in LEVELS]
+    bars = axis.bar(LEVEL_LABELS, values, color=["#579082", "#AA772E", "#BA5634", "#852F39"])
+    axis.bar_label(bars, padding=4)
+    axis.set_title("Распределение угроз по уровням риска", loc="left", fontweight="bold")
+    axis.set_ylabel("Число угроз")
+    axis.set_ylim(0, max(1.0, max(values) * 1.30 + 0.1))
+    axis.yaxis.get_major_locator().set_params(integer=True)
+    axis.grid(axis="y", alpha=0.22)
+    axis.set_axisbelow(True)
+    fig.tight_layout()
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
+def load_config(path):
+    defaults = read_json(ROOT / "config.example.json")
+    settings = read_json(path)
+    if not isinstance(settings, dict):
+        raise ValueError("Конфигурация должна быть JSON-объектом.")
+    unknown = settings.keys() - defaults.keys()
+    if unknown:
+        raise ValueError("Неизвестные параметры конфигурации: " + ", ".join(sorted(unknown)))
+    if "email" in settings and not isinstance(settings["email"], dict):
+        raise ValueError("email должен быть JSON-объектом.")
+    effective = dict(defaults, **settings)
+    effective["email"] = dict(defaults["email"], **settings.get("email", {}))
+    for key in ("logs", "cves", "output"):
+        if not isinstance(effective[key], str) or not effective[key].strip():
+            raise ValueError(f"{key} должен содержать путь.")
+        base = path.parent if key in settings else ROOT
+        effective[key] = base / effective[key]
+    return effective
+
+
+def parse_arguments(argv):
+    default_config = ROOT / "config.json"
+    if not default_config.exists():
+        default_config = ROOT / "config.example.json"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--logs", type=Path, default=ROOT / "examples" / "eve.json")
-    parser.add_argument("--cves", type=Path, default=ROOT / "examples" / "cves.txt")
-    parser.add_argument("--output", type=Path, default=ROOT / "results")
-    parser.add_argument("--dns-threshold", type=int, default=10)
-    parser.add_argument("--cvss-threshold", type=float, default=7.0)
-    parser.add_argument("--live", action="store_true", help="Запросить Vulners API вместо локального примера")
-    parser.add_argument("--telegram", action="store_true", help="Отправить сводку в настроенный Telegram-чат")
-    args = parser.parse_args()
-    if args.dns_threshold < 1 or not 0 <= args.cvss_threshold <= 10:
-        parser.error("Нужны порог DNS ≥ 1 и порог CVSS в диапазоне от 0 до 10.")
-
+    parser.add_argument("--config", type=Path, default=default_config)
+    parser.add_argument("--logs", type=Path)
+    parser.add_argument("--cves", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--dns-threshold", type=int)
+    parser.add_argument("--cvss-threshold", type=float)
+    parser.add_argument("--vt-request-limit", type=int)
+    parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
+    parser.add_argument("--live", action="store_true", help="Запросить Vulners API")
+    parser.add_argument("--vt-live", action="store_true", help="Проверять публичные IP через VirusTotal")
+    notifications = parser.add_mutually_exclusive_group()
+    notifications.add_argument("--telegram", action="store_const", const="telegram", dest="channel")
+    notifications.add_argument("--email", action="store_const", const="email", dest="channel")
+    args = parser.parse_args(argv)
     try:
-        ids = list(dict.fromkeys(line.strip().upper() for line in
-                                args.cves.read_text(encoding="utf-8-sig").splitlines() if line.strip()))
-        if not 1 <= len(ids) <= 100 or any(not CVE_PATTERN.fullmatch(cve) for cve in ids):
-            raise ValueError("Список должен содержать от 1 до 100 корректных CVE.")
-        peaks, queries, skipped = dns_peaks(args.logs)
+        settings = load_config(args.config)
+        for key in ("logs", "cves", "output", "dns_threshold", "cvss_threshold", "vt_request_limit"):
+            value = getattr(args, key)
+            if value is not None:
+                settings[key] = value
+        dns, cvss, limit = (settings[k] for k in ("dns_threshold", "cvss_threshold", "vt_request_limit"))
+        if type(dns) is not int or dns < 1:
+            raise ValueError("Порог DNS должен быть целым положительным числом.")
+        if type(cvss) not in (int, float) or not 0 <= cvss <= 10:
+            raise ValueError("Порог CVSS должен быть числом от 0 до 10.")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Лимит VirusTotal должен быть целым числом от 1 до 100.")
+        email = settings["email"]
+        if type(email["port"]) is not int or not 1 <= email["port"] <= 65535:
+            raise ValueError("Порт SMTP должен быть целым числом от 1 до 65535.")
+        if any(not isinstance(email[k], str) for k in ("host", "sender", "recipient")):
+            raise ValueError("Хост и адреса SMTP должны быть строками.")
+        secrets = dict(dotenv_values(args.env_file, interpolate=False)) if args.env_file.exists() else {}
+        secrets.update(os.environ)
     except (OSError, ValueError) as error:
-        print("Ошибка входных данных: {}".format(error), file=sys.stderr)
-        return 2
+        parser.error(str(error))
+    return args, settings, secrets
 
-    dns_findings = [
+
+def collect_suricata(path, threshold):
+    status = {"file": path.name, "dns_queries": 0, "invalid_records": 0}
+    try:
+        peaks, queries, skipped = dns_peaks(path)
+    except (OSError, ValueError) as error:
+        LOG.error("Suricata: не удалось прочитать журнал %s (%s).", path.name, type(error).__name__)
+        status.update(status="error", reason="log_unreadable")
+        return pd.DataFrame(columns=["ip", "minute_utc", "queries"]), [], status
+    if skipped:
+        LOG.warning("Suricata: пропущено некорректных записей: %d.", skipped)
+    status.update(status="partial" if skipped else "ok", dns_queries=queries, invalid_records=skipped)
+    findings = [
         {"type": "dns_burst", "ip": row.ip, "queries": int(row.queries),
          "minute_utc": row.minute_utc.isoformat()}
-        for row in peaks.itertuples(index=False) if row.queries >= args.dns_threshold
+        for row in peaks.itertuples(index=False) if row.queries >= threshold
     ]
-    source_status = {"mode": "api" if args.live else "sample_response", "requested_cves": ids}
-    try:
-        payload = lookup_vulnerabilities(ids, args.live)
-        vulnerabilities, unresolved = analyze_vulnerabilities(payload, ids, args.cvss_threshold)
-        source_status.update(status="partial" if unresolved else "ok", unresolved=unresolved)
-    except (OSError, ValueError, requests.RequestException) as error:
-        detail = "Ошибка запроса к Vulners API." if isinstance(error, requests.RequestException) else str(error)
-        print(detail, file=sys.stderr)
-        source_status.update(status="error", error=detail)
-        vulnerabilities = []
+    return peaks, findings, status
 
-    findings = dns_findings + vulnerabilities
-    telegram = react(findings, args.telegram)
+
+def collect_vulners(path, live, key, threshold):
+    status = {"mode": "api" if live else "sample_response", "requested_cves": []}
+    try:
+        ids = list(dict.fromkeys(line.strip().upper() for line in
+                                path.read_text(encoding="utf-8-sig").splitlines() if line.strip()))
+        if not 1 <= len(ids) <= 100 or any(not CVE_PATTERN.fullmatch(cve) for cve in ids):
+            raise ValueError("Список должен содержать от 1 до 100 корректных CVE.")
+        status["requested_cves"] = ids
+        payload = lookup_vulnerabilities(ids, live, key)
+        findings, unresolved = analyze_vulnerabilities(payload, ids, threshold)
+        status.update(status="partial" if unresolved else "ok", unresolved=unresolved)
+        if unresolved:
+            LOG.warning("Vulners: нет оценки для %d CVE.", len(unresolved))
+        return findings, status
+    except (OSError, ValueError) as error:
+        LOG.error("Vulners: %s", error)
+        status.update(status="error", reason=getattr(error, "reason", "invalid_input"), error=str(error))
+        return [], status
+
+
+def run(args, settings, secrets):
+    dnst = settings["dns_threshold"]
+    cvs = settings["cvss_threshold"]
+    output = settings["output"]
+    peaks, dns_findings, suricata = collect_suricata(settings["logs"], dnst)
+    cv_findings, vulners = collect_vulners(settings["cves"], args.live, secrets.get("VULNERS_API_KEY"), cvs)
+    mode = "api" if args.vt_live else "disabled" if args.live else "fixture"
+    if mode == "fixture":
+        try:
+            fixture = read_json(ROOT / "examples" / "virustotal_response.json")
+            if not isinstance(fixture, dict):
+                raise ValueError("Ожидается объект JSON.")
+        except (OSError, ValueError) as error:
+            LOG.error("Не удалось загрузить учебную репутацию: %s", error)
+            fixture = None
+    else:
+        fixture = {}
+    vt = enrich_dns(dns_findings, mode if fixture is not None else "disabled", fixture or {},
+                    secrets.get("VIRUSTOTAL_API_KEY"), settings["vt_request_limit"])
+    if fixture is None:
+        vt.update(mode="fixture", status="error", error="fixture_unreadable")
+
+    findings = dns_findings + cv_findings
+    for finding in findings:
+        assess_risk(finding, dnst)
+    notifications = respond(findings)
+    delivery = notify(args.channel, notifications, settings["email"], secrets)
+    counts = {level: sum(f["risk_level"] == level for f in findings) for level in LEVELS}
+    source_states = {"suricata": suricata, "vulners": vulners, "virustotal": vt}
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "thresholds": {"dns_queries_per_minute": args.dns_threshold, "cvss": args.cvss_threshold},
-        "sources": {
-            "suricata": {"file": args.logs.name, "dns_queries": queries, "invalid_records": skipped},
-            "vulners": source_status,
-        },
-        "summary": {"dns_bursts": len(dns_findings), "high_cvss_vulnerabilities": len(vulnerabilities)},
-        "telegram": telegram,
+        "thresholds": {"dns_queries_per_minute": dnst, "cvss": cvs},
+        "sources": source_states,
+        "summary": {"dns_bursts": len(dns_findings), "high_cvss_vulnerabilities": len(cv_findings)},
+        "risk_distribution": counts,
+        "telegram": delivery if args.channel == "telegram" else "disabled",
+        "notifications": {"channel": args.channel, "status": delivery},
         "findings": findings,
     }
+    save_chart(peaks, dnst, output / "dns_top5.png")
+    save_risk_chart(counts, output / "risk_distribution.png")
+    (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+                                        + "\n", encoding="utf-8")
+    print(f"Сигналов: {len(findings)}. Результаты: {output}")
+    LOG.info("Завершено. Suricata=%s Vulners=%s VirusTotal=%s уведомление=%s",
+             suricata["status"], vulners["status"], vt["status"], delivery)
+    problems = [f"{name}={source['status']}" for name, source in source_states.items()
+                if source["status"] in {"error", "partial"}]
+    if delivery in {"configuration_error", "delivery_error"}:
+        problems.append(f"notifications={delivery}")
+    if problems:
+        print(f"Частичный результат ({', '.join(problems)}). Подробности: {output / 'monitor.log'}",
+              file=sys.stderr)
+    return int(bool(problems))
+
+
+def main(argv=None):
+    args, settings, secrets = parse_arguments(argv)
+    handler = None
     try:
-        args.output.mkdir(parents=True, exist_ok=True)
-        save_chart(peaks, args.dns_threshold, args.output / "dns_top5.png")
-        (args.output / "report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
+        output = settings["output"]
+        output.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(output / "monitor.log", encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s"))
+        LOG.addHandler(handler)
+        LOG.setLevel(logging.INFO)
+        LOG.info("Запуск. Vulners live=%s, VirusTotal live=%s", args.live, args.vt_live)
+        return run(args, settings, secrets)
     except OSError as error:
-        print("Ошибка записи результатов: {}".format(error), file=sys.stderr)
+        LOG.error("Ошибка записи: %s", error)
+        print(f"Ошибка записи: {error}", file=sys.stderr)
         return 2
-    print("Сигналов: {}. Результаты: {}".format(len(findings), args.output))
-    return int(source_status["status"] != "ok" or telegram in {"configuration_error", "delivery_error"})
+    finally:
+        if handler is not None:
+            LOG.removeHandler(handler)
+            handler.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,14 @@
+{
+  "logs": "examples/eve.json",
+  "cves": "examples/cves.txt",
+  "output": "results",
+  "dns_threshold": 10,
+  "cvss_threshold": 7.0,
+  "vt_request_limit": 4,
+  "email": {
+    "host": "",
+    "port": 587,
+    "sender": "",
+    "recipient": ""
+  }
+}

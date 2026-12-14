@@ -1,0 +1,127 @@
+{
+  "generated_at_utc": "2026-12-14T13:44:15+00:00",
+  "thresholds": {
+    "dns_queries_per_minute": 10,
+    "cvss": 7.0
+  },
+  "sources": {
+    "suricata": {
+      "file": "eve.json",
+      "dns_queries": 53,
+      "invalid_records": 0,
+      "status": "ok"
+    },
+    "vulners": {
+      "mode": "sample_response",
+      "requested_cves": [
+        "CVE-2023-6548",
+        "CVE-2024-3400",
+        "CVE-2023-38545"
+      ],
+      "status": "ok",
+      "unresolved": []
+    },
+    "virustotal": {
+      "mode": "fixture",
+      "status": "ok",
+      "attempted": 2,
+      "matched": 2,
+      "unresolved": []
+    }
+  },
+  "summary": {
+    "dns_bursts": 2,
+    "high_cvss_vulnerabilities": 2
+  },
+  "risk_distribution": {
+    "low": 0,
+    "medium": 1,
+    "high": 1,
+    "critical": 2
+  },
+  "telegram": "disabled",
+  "notifications": {
+    "channel": null,
+    "status": "disabled"
+  },
+  "findings": [
+    {
+      "type": "dns_burst",
+      "ip": "192.0.2.14",
+      "queries": 22,
+      "minute_utc": "2026-12-02T13:20:00+00:00",
+      "correlation": {
+        "key": "src_ip",
+        "value": "192.0.2.14",
+        "virustotal": {
+          "status": "matched",
+          "malicious": 5,
+          "suspicious": 1
+        }
+      },
+      "risk_score": 100,
+      "risk_level": "critical",
+      "risk_factors": {
+        "frequency_points": 60,
+        "reputation_points": 40,
+        "reputation_status": "matched"
+      },
+      "response": "simulated_ip_block"
+    },
+    {
+      "type": "dns_burst",
+      "ip": "192.0.2.32",
+      "queries": 14,
+      "minute_utc": "2026-12-02T13:20:00+00:00",
+      "correlation": {
+        "key": "src_ip",
+        "value": "192.0.2.32",
+        "virustotal": {
+          "status": "matched",
+          "malicious": 0,
+          "suspicious": 0
+        }
+      },
+      "risk_score": 42.0,
+      "risk_level": "medium",
+      "risk_factors": {
+        "frequency_points": 42.0,
+        "reputation_points": 0.0,
+        "reputation_status": "matched"
+      },
+      "response": "console_review"
+    },
+    {
+      "type": "vulnerability",
+      "cve": "CVE-2023-6548",
+      "title": "Пример записи о недостатке проверки входных данных",
+      "cvss": 8.8,
+      "cvss_version": "3.1",
+      "known_exploitation": false,
+      "risk_score": 74.8,
+      "risk_level": "high",
+      "risk_factors": {
+        "cvss_points": 74.8,
+        "exploitation_points": 0,
+        "known_exploitation": false
+      },
+      "response": "console_notification"
+    },
+    {
+      "type": "vulnerability",
+      "cve": "CVE-2024-3400",
+      "title": "Пример записи о критической уязвимости",
+      "cvss": 10.0,
+      "cvss_version": "3.1",
+      "known_exploitation": true,
+      "risk_score": 100.0,
+      "risk_level": "critical",
+      "risk_factors": {
+        "cvss_points": 85.0,
+        "exploitation_points": 15,
+        "known_exploitation": true
+      },
+      "response": "urgent_console_notification"
+    }
+  ]
+}

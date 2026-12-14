@@ -10,7 +10,10 @@
             "version": "3.1"
           }
         },
-        "id": "CVE-2023-6548"
+        "id": "CVE-2023-6548",
+        "exploitation": {
+          "wildExploited": false
+        }
       },
       "CVE-2024-3400": {
         "title": "Пример записи о критической уязвимости",
@@ -20,7 +23,10 @@
             "version": "3.1"
           }
         },
-        "id": "CVE-2024-3400"
+        "id": "CVE-2024-3400",
+        "exploitation": {
+          "wildExploited": true
+        }
       },
       "CVE-2023-38545": {
         "title": "Пример записи с оценкой ниже порога",
