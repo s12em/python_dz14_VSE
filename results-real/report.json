@@ -1,0 +1,39 @@
+{
+  "generated_at_utc": "2026-12-14T12:41:01+00:00",
+  "thresholds": {
+    "dns_queries_per_minute": 10,
+    "cvss": 7.0
+  },
+  "sources": {
+    "suricata": {
+      "file": "eve.json",
+      "dns_queries": 3,
+      "invalid_records": 0
+    },
+    "vulners": {
+      "mode": "api",
+      "requested_cves": [
+        "CVE-2023-6548",
+        "CVE-2024-3400",
+        "CVE-2023-38545"
+      ],
+      "status": "ok",
+      "unresolved": []
+    }
+  },
+  "summary": {
+    "dns_bursts": 0,
+    "high_cvss_vulnerabilities": 1
+  },
+  "telegram": "disabled",
+  "findings": [
+    {
+      "type": "vulnerability",
+      "cve": "CVE-2024-3400",
+      "title": "CVE-2024-3400 PAN-OS: Arbitrary File Creation Leads to OS Command Injection Vulnerability in GlobalProtect",
+      "cvss": 10.0,
+      "cvss_version": "3.1",
+      "response": "console_notification"
+    }
+  ]
+}
